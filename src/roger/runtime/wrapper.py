@@ -90,6 +90,36 @@ def _stop(child: subprocess.Popen) -> int:
     return 130 if rc < 0 else rc                       # POSIX reports death-by-signal as -SIG
 
 
+# How long the runtime gets to exit on a supervisor's SIGTERM before roger kills it. Supervisors
+# (rookery, systemd, docker stop) SIGKILL roger after a grace period of their own — rookery's is 10 s —
+# and a SIGKILL can't be passed on, so the runtime must be gone well inside it.
+TERM_GRACE_S = 6
+
+
+class _Terminated(BaseException):
+    """Raised in the main thread by SIGTERM. A BaseException, so the training round's `except Exception`
+    (which reports a failure) lets it through to run() like a Ctrl-C."""
+
+
+def _on_sigterm(signum, frame):
+    raise _Terminated
+
+
+def _terminate(child: subprocess.Popen) -> int:
+    """After a supervisor's SIGTERM. Unlike _stop there's no time for self-grades or the interrupt-then-
+    terminate ladder: pass the terminate to the runtime's whole group, then kill whatever is left."""
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)       # a second SIGTERM must not abandon the runtime mid-stop
+    _signal(child, "terminate")
+    try:
+        rc = child.wait(timeout=TERM_GRACE_S)
+    except subprocess.TimeoutExpired:
+        _signal(child, "kill")
+        rc = child.wait()
+    if sys.platform != "win32":
+        _signal(child, "kill")                          # leftovers in the group, as in _stop
+    return 128 - rc if rc < 0 else rc                   # -15 → 143, the shell's convention
+
+
 def run(argv: list[str]) -> int:
     binary = shutil.which(argv[0])
     if binary is None:
@@ -138,6 +168,9 @@ def run(argv: list[str]) -> int:
         f"saving chats to {capture.messages_dir(provider)}; self-grading chats idle for "
         f"{grader.IDLE_S // 60} min", file=sys.stderr)
 
+    # A supervisor stops roger with SIGTERM, which Python would act on by dying on the spot: the
+    # runtime sits in its own session, so it would be left running, holding the GPU and its port.
+    signal.signal(signal.SIGTERM, _on_sigterm)
     # Inherit stdio so the runtime's output is exactly as if launched directly, but put it in its
     # own process group: the terminal's Ctrl-C must reach only roger, which grades the still-open
     # conversations while the runtime is up and only then forwards the interrupt (_stop).
@@ -147,6 +180,7 @@ def run(argv: list[str]) -> int:
     # Once the runtime answers, say whether the federation trains the model it serves (and which models it
     # does accept). Off-thread: the relay must not wait on a model load or a federation round-trip.
     threading.Thread(target=notice.run, args=(backend, lambda: child.poll() is None), daemon=True).start()
+    terminated = False
     try:
         rc = _wait(child)
     except KeyboardInterrupt:
@@ -155,15 +189,27 @@ def run(argv: list[str]) -> int:
             grader.grade_pending(registry, backend, p.request_model)
         except KeyboardInterrupt:                      # second Ctrl-C: skip the remaining grades
             say("skipping remaining self-grades", file=sys.stderr)
-        rc = _stop(child)
+        except _Terminated:                            # a supervisor's stop overrides the grading
+            terminated = True
+        rc = _terminate(child) if terminated else _stop(child)
+    except _Terminated:
+        stop.set()
+        terminated = True
+        rc = _terminate(child)
     finally:
         proxy.stop(srv)
+    if terminated:
+        # The supervisor stopped us to reuse the GPU (a model swap, an idle unload) and will SIGKILL us
+        # soon, so no training round now. Chats already self-graded (idle IDLE_S) stay for the next one.
+        say("stopped by SIGTERM: training skipped; the conversations are kept for next time.",
+            file=sys.stderr)
+        return rc
     # The runtime is gone and its VRAM free: train on what has piled up, if enough has. Never changes
     # the exit status — that stays the runtime's.
     try:
         from roger import config
         train.maybe_train(provider, served, config.load())
-    except KeyboardInterrupt:
+    except (KeyboardInterrupt, _Terminated):
         say("training skipped; the conversations are kept for next time.", file=sys.stderr)
     return rc
 

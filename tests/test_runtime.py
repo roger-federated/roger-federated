@@ -958,3 +958,64 @@ def test_stop_takes_down_the_runtimes_workers_too():
     else:
         os.kill(worker, signal.SIGKILL)
         pytest.fail("the runtime's worker outlived _stop")
+
+
+def _gone(pid):
+    for _ in range(50):                         # the orphan is reaped by init asynchronously
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        time.sleep(0.05)
+    os.kill(pid, 9)
+    return False
+
+
+@pytest.mark.skipif(os.name == "nt", reason="process groups are POSIX")
+def test_terminate_kills_a_runtime_that_ignores_sigterm(monkeypatch):
+    # A supervisor SIGKILLs roger after its own grace period, so _terminate may not wait on a runtime
+    # that shrugs off the terminate: it kills the group after TERM_GRACE_S.
+    import signal, subprocess
+    from roger.runtime import wrapper
+    monkeypatch.setattr(wrapper, "TERM_GRACE_S", 0.5)
+    child = subprocess.Popen(["sh", "-c", "trap '' TERM; sleep 60 & echo $!; wait"], stdout=subprocess.PIPE,
+                             start_new_session=True, text=True)
+    worker = int(child.stdout.readline())
+    prev = signal.getsignal(signal.SIGTERM)
+    try:
+        assert wrapper._terminate(child) == 128 + signal.SIGKILL
+    finally:
+        signal.signal(signal.SIGTERM, prev)     # _terminate ignores further SIGTERMs in this process
+    assert _gone(worker), "the runtime's worker outlived _terminate"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="SIGTERM to self and process groups are POSIX")
+def test_sigterm_stops_the_runtime_and_skips_grading_and_training(tmp_path, monkeypatch):
+    # What rookery/systemd do on a swap or stop: SIGTERM to roger's pid only. Python's default would kill
+    # roger on the spot and leave the runtime (in its own session) running with the GPU and the port.
+    import signal
+    from roger.runtime import adapter, notice, train, wrapper
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    runtime = bin_dir / "fake-runtime"
+    runtime.write_text(f"#!/bin/sh\nsleep 60 & echo $! > {tmp_path / 'worker'}\nwait\n")
+    runtime.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setattr(capture, "state_dir", lambda: str(tmp_path))
+    monkeypatch.setattr(adapter, "prepare", lambda argv: None)
+    monkeypatch.setattr(notice, "run", lambda *a: None)
+    monkeypatch.setattr(grader, "run", lambda *a: None)
+    called = []
+    monkeypatch.setattr(grader, "grade_pending", lambda *a: called.append("grade"))
+    monkeypatch.setattr(train, "maybe_train", lambda *a: called.append("train"))
+    timer = threading.Timer(1.0, os.kill, (os.getpid(), signal.SIGTERM))
+    prev = signal.getsignal(signal.SIGTERM)
+    try:
+        timer.start()
+        rc = wrapper.run(["fake-runtime", "--port", str(dialect.free_port())])
+    finally:
+        timer.cancel()
+        signal.signal(signal.SIGTERM, prev)
+    assert rc == 128 + signal.SIGTERM
+    assert called == []                         # no time for either before the supervisor's SIGKILL
+    assert _gone(int((tmp_path / "worker").read_text()))
