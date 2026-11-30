@@ -990,7 +990,7 @@ def test_terminate_kills_a_runtime_that_ignores_sigterm(monkeypatch):
 
 
 @pytest.mark.skipif(os.name == "nt", reason="SIGTERM to self and process groups are POSIX")
-def test_sigterm_stops_the_runtime_and_skips_grading_and_training(tmp_path, monkeypatch):
+def test_sigterm_stops_the_runtime_and_defers_training(tmp_path, monkeypatch):
     # What rookery/systemd do on a swap or stop: SIGTERM to roger's pid only. Python's default would kill
     # roger on the spot and leave the runtime (in its own session) running with the GPU and the port.
     import signal
@@ -1008,6 +1008,7 @@ def test_sigterm_stops_the_runtime_and_skips_grading_and_training(tmp_path, monk
     called = []
     monkeypatch.setattr(grader, "grade_pending", lambda *a: called.append("grade"))
     monkeypatch.setattr(train, "maybe_train", lambda *a: called.append("train"))
+    monkeypatch.setattr(train, "spawn_later", lambda *a: called.append("later") or True)
     timer = threading.Timer(1.0, os.kill, (os.getpid(), signal.SIGTERM))
     prev = signal.getsignal(signal.SIGTERM)
     try:
@@ -1017,5 +1018,50 @@ def test_sigterm_stops_the_runtime_and_skips_grading_and_training(tmp_path, monk
         timer.cancel()
         signal.signal(signal.SIGTERM, prev)
     assert rc == 128 + signal.SIGTERM
-    assert called == []                         # no time for either before the supervisor's SIGKILL
+    assert called == ["later"]                  # no time for either before the supervisor's SIGKILL
     assert _gone(int((tmp_path / "worker").read_text()))
+
+
+@pytest.mark.skipif(os.name == "nt", reason="the deferred round follows a SIGTERM, which is POSIX")
+def test_deferred_round_trains_only_on_an_idle_gpu(tmp_path, monkeypatch):
+    from roger.runtime import train
+    monkeypatch.setattr(capture, "state_dir", lambda: str(tmp_path))
+    monkeypatch.setattr(train, "SETTLE_S", 0)
+    calls = []
+    monkeypatch.setattr(train, "maybe_train", lambda *a, **k: calls.append(a[:2]))
+    import roger.config
+    monkeypatch.setattr(roger.config, "load", lambda: {})
+    monkeypatch.setattr(train, "_gpu_idle", lambda: False)   # a swap started the next runtime
+    train._later("llama-server", "m.gguf")
+    assert calls == []
+    monkeypatch.setattr(train, "_gpu_idle", lambda: True)
+    train._later("llama-server", "m.gguf")
+    assert calls == [("llama-server", "m.gguf")]
+    assert train._holder() == (False, None)                 # the lock went with the round
+
+
+@pytest.mark.skipif(os.name == "nt", reason="the deferred round follows a SIGTERM, which is POSIX")
+def test_preempt_interrupts_a_waiting_round_before_the_runtime_starts(tmp_path, monkeypatch):
+    # The next launch (rookery waking the profile) must get the GPU back from a round still waiting or
+    # training, and the round must keep its conversations rather than die mid-upload.
+    import subprocess as sp, sys
+    from roger.runtime import train
+    monkeypatch.setattr(capture, "state_dir", lambda: str(tmp_path))
+    code = ("import signal, roger.runtime.train as t, roger.runtime.capture as c\n"
+            f"c.state_dir = lambda: {str(tmp_path)!r}\n"
+            "signal.signal(signal.SIGINT, signal.default_int_handler)\n"
+            "t._later('llama-server', 'm.gguf')\n")
+    child = sp.Popen([sys.executable, "-c", code], stderr=sp.PIPE, text=True, start_new_session=True)
+    try:
+        for _ in range(100):
+            held, pid = train._holder()
+            if held and pid:
+                break
+            time.sleep(0.1)
+        assert (held, pid) == (True, child.pid)
+        train.preempt(timeout=10)
+        assert child.wait(timeout=5) == 0
+        assert "conversations are kept" in child.stderr.read()
+        assert train._holder() == (False, None)
+    finally:
+        child.kill()

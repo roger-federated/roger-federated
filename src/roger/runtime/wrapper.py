@@ -22,7 +22,8 @@ On the first launch of each day the federation's model update is pulled, and eve
 the runtime as a LoRA adapter (llama-server --lora / vllm --lora-modules); the model file is never touched.
 Once the runtime is up, tells you whether your federations train the model it serves (and which ones they do).
 After the runtime exits, once enough graded chats have piled up ("train_every"), trains that adapter on
-them locally and contributes the update (Ctrl-C skips); contributed chats are then deleted."""
+them locally and contributes the update (Ctrl-C skips); contributed chats are then deleted. Stopped by
+SIGTERM (rookery, systemd), it leaves that round to a background process that waits for an idle GPU."""
 
 
 def _passthrough(argv: list[str]) -> int:
@@ -168,6 +169,7 @@ def run(argv: list[str]) -> int:
         f"saving chats to {capture.messages_dir(provider)}; self-grading chats idle for "
         f"{grader.IDLE_S // 60} min", file=sys.stderr)
 
+    train.preempt()                                    # a round left by the last SIGTERM gives the GPU back
     # A supervisor stops roger with SIGTERM, which Python would act on by dying on the spot: the
     # runtime sits in its own session, so it would be left running, holding the GPU and its port.
     signal.signal(signal.SIGTERM, _on_sigterm)
@@ -200,9 +202,15 @@ def run(argv: list[str]) -> int:
         proxy.stop(srv)
     if terminated:
         # The supervisor stopped us to reuse the GPU (a model swap, an idle unload) and will SIGKILL us
-        # soon, so no training round now. Chats already self-graded (idle IDLE_S) stay for the next one.
-        say("stopped by SIGTERM: training skipped; the conversations are kept for next time.",
-            file=sys.stderr)
+        # soon, so no round here: a detached one runs if the GPU stays idle (train.spawn_later).
+        try:
+            later = train.spawn_later(provider, served)
+        except Exception as e:
+            later = False
+            say(f"no background training round ({e.__class__.__name__}: {e})", file=sys.stderr)
+        say("stopped by SIGTERM: " + (f"training in the background once the GPU has been idle for "
+            f"{train.SETTLE_S} s (log: ~/.roger/train.log)." if later else
+            "no training round now; the conversations are kept for next time."), file=sys.stderr)
         return rc
     # The runtime is gone and its VRAM free: train on what has piled up, if enough has. Never changes
     # the exit status — that stays the runtime's.

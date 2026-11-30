@@ -86,7 +86,10 @@
   Ctrl-C ordering the runtime child runs in its **own process group** (`start_new_session` /
   `CREATE_NEW_PROCESS_GROUP`) and gets the interrupt from roger after grading; a second Ctrl-C skips.
   A supervisor's SIGTERM (rookery, systemd; they SIGKILL after ~10 s) takes `wrapper._terminate`
-  instead: no pending self-grades, terminate to the group, kill after `TERM_GRACE_S`, no training round.
+  instead: no pending self-grades, terminate to the group, kill after `TERM_GRACE_S`. The training round
+  then runs detached (`train.spawn_later`, log `~/.roger/train.log`) once the GPU has stayed free of
+  compute processes for `SETTLE_S`, and the next launch interrupts it first (`train.preempt`, flock on
+  `~/.roger/train.lock`), keeping its conversations.
 - **Tool-result signals over the wire (`runtime/signals.py`).** The verifiable per-step reward: the
   client runs the tools, so `capture` scores the `role: "tool"` / `function_call_output`
   items in each request's history (nonzero exit code in any common phrasing, error strings, "Command

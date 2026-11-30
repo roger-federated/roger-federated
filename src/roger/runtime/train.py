@@ -11,8 +11,14 @@ supersedes — and kept otherwise; Ctrl-C skips the round and keeps them too.
 A conversation is the chain of capture files one chat produced (every request re-sends the full history,
 so the newest file of a chat contains all earlier ones); it is ready once its newest file carries the
 model's self-evaluation scores (runtime/grader.py).
+
+Under a supervisor (rookery, systemd) the runtime never exits on its own: it is stopped by a SIGTERM
+followed seconds later by a SIGKILL, too soon for a round at exit, and the next start can't hold the
+runtime back for one either (rookery gives llama-server two minutes to answer health). So that path
+hands the round to a detached process (spawn_later) that trains once the GPU has stayed idle, and the
+next roger launch interrupts it (preempt) before starting its runtime.
 """
-import glob, json, os, sys
+import glob, json, os, signal, subprocess, sys, time
 
 from roger.federated import CLIENT_VERSION, UPDATE_CMD, transport
 from roger.runtime import adapter, capture, grader, notice
@@ -106,14 +112,19 @@ def _refresh(url: str, served: str, model_id: str) -> bytes | None:
     return transport.load_global(url, served)
 
 
-def maybe_train(provider: str, served: str | None, cfg: dict, out=sys.stderr) -> None:
-    feds = cfg.get("federations") or []
-    if served is None or not feds or not cfg.get("contribute", True):
-        return                                       # nothing to send a gradient to: never train
+def _due(provider: str, served: str | None, cfg: dict) -> list[dict] | None:
+    """The conversations to train on if a round is due, else None."""
+    if served is None or not cfg.get("federations") or not cfg.get("contribute", True):
+        return None                                  # nothing to send a gradient to: never train
     convs = ready(conversations(provider, served))
-    if len(convs) < int(cfg.get("train_every", 8)):
+    return convs if len(convs) >= int(cfg.get("train_every", 8)) else None
+
+
+def maybe_train(provider: str, served: str | None, cfg: dict, out=sys.stderr) -> None:
+    convs = _due(provider, served, cfg)
+    if convs is None:
         return
-    fed, skipped = _federation(feds, served)
+    fed, skipped = _federation(cfg["federations"], served)
     # The config order is the user's priority, so every federation passed over is named with its reason.
     for url, why in skipped:
         say(f"not training for {url}: {why}.", file=out)
@@ -158,3 +169,106 @@ def maybe_train(provider: str, served: str | None, cfg: dict, out=sys.stderr) ->
     else:
         say(f"{url} didn't accept the update; the conversations are kept for next time.", file=out)
 
+
+# ---------------------------------------------------------------------------
+# The round after a supervisor's stop (POSIX only: that path is SIGTERM's)
+# ---------------------------------------------------------------------------
+
+# How long the GPU must stay free after the stop before the round starts: a model swap starts the next
+# runtime right away, an idle unload starts nothing.
+SETTLE_S = 60
+
+
+def _lock() -> str:
+    return os.path.join(capture.state_dir(), "train.lock")
+
+
+def _holder() -> tuple[bool, int | None]:
+    """(a background round is running, its pid). It holds an flock on train.lock for its whole life, so a
+    stale pid left in the file is never taken for it."""
+    import fcntl
+    os.makedirs(capture.state_dir(), exist_ok=True)
+    with open(_lock(), "a+") as f:
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return False, None                       # released on close
+        except OSError:
+            f.seek(0)
+            pid = f.read().strip()
+            return True, int(pid) if pid.isdigit() else None
+
+
+def _gpu_idle() -> bool:
+    """No compute process on any GPU. Unknown counts as busy: training next to a runtime would take
+    the VRAM it needs."""
+    try:
+        r = subprocess.run(["nvidia-smi", "--query-compute-apps=pid", "--format=csv,noheader"],
+                           capture_output=True, text=True, timeout=20)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return r.returncode == 0 and not r.stdout.strip()
+
+
+def spawn_later(provider: str, served: str | None) -> bool:
+    """After a SIGTERM: if a round is due, leave a detached process to run it (log: ~/.roger/train.log)."""
+    from roger import config
+    if sys.platform == "win32" or _due(provider, served, config.load()) is None or _holder()[0]:
+        return False
+    with open(os.path.join(capture.state_dir(), "train.log"), "a") as log:
+        subprocess.Popen([sys.executable, "-m", "roger.runtime.train", provider, served],
+                         stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True)
+    return True
+
+
+def preempt(timeout: float = 30) -> None:
+    """Before roger starts a runtime: interrupt a background round (its conversations are kept) and wait
+    for it to exit, so the runtime gets the GPU."""
+    if sys.platform == "win32":
+        return
+    held, pid = _holder()
+    if not held:
+        return
+    say("interrupting the background training round to start the runtime; its conversations are kept.")
+    sig, deadline = signal.SIGINT, time.monotonic() + timeout
+    while held:
+        if pid:
+            try:
+                os.kill(pid, sig)
+            except ProcessLookupError:
+                pass
+        if time.monotonic() > deadline:
+            sig, deadline = signal.SIGKILL, time.monotonic() + 5
+        time.sleep(0.5)
+        held, pid = _holder()
+
+
+def _later(provider: str, served: str) -> None:
+    import fcntl
+    os.makedirs(capture.state_dir(), exist_ok=True)
+    f = open(_lock(), "a+")
+    try:
+        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        return                                       # another round is already waiting or training
+    f.truncate(0)
+    f.write(str(os.getpid()))
+    f.flush()
+    say(f"{time.strftime('%Y-%m-%d %H:%M:%S')}: training round for {served} after a stop, "
+        f"once the GPU has been idle for {SETTLE_S} s")
+    try:
+        time.sleep(SETTLE_S)
+        if not _gpu_idle():
+            say("the GPU is in use again; training after the next stop instead.")
+            return
+        from roger import config
+        maybe_train(provider, served, config.load())
+    except KeyboardInterrupt:
+        say("training skipped: roger started a runtime again; the conversations are kept.")
+
+
+if __name__ == "__main__":
+    # roger ignores SIGTERM while it stops its runtime and this process inherits that; Python also keeps
+    # an inherited SIGINT ignore. preempt interrupts with SIGINT, and a stop of the service must work.
+    signal.signal(signal.SIGTERM, signal.SIG_DFL)
+    signal.signal(signal.SIGINT, signal.default_int_handler)
+    _later(sys.argv[1], sys.argv[2])
