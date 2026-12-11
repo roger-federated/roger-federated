@@ -1062,6 +1062,23 @@ def test_deferred_round_trains_only_on_an_idle_gpu(tmp_path, monkeypatch):
     assert train._holder() == (False, None)                 # the lock went with the round
 
 
+def test_nvidia_smi_is_found_off_a_services_minimal_path(tmp_path, monkeypatch):
+    # rookery runs roger as a systemd unit with only /usr/bin etc. on PATH; WSL keeps nvidia-smi in
+    # /usr/lib/wsl/lib, so a bare lookup failed and the idle check read "busy" for ever.
+    from roger.runtime import train
+    wsl = tmp_path / "nvidia-smi"
+    wsl.write_text("#!/bin/sh\n")
+    wsl.chmod(0o755)
+    monkeypatch.setattr(train, "_WSL_NVIDIA_SMI", str(wsl))
+    monkeypatch.setattr(train.shutil, "which", lambda name: None)
+    assert train._nvidia_smi() == str(wsl)
+    monkeypatch.setattr(train.shutil, "which", lambda name: "/usr/bin/nvidia-smi")
+    assert train._nvidia_smi() == "/usr/bin/nvidia-smi"           # PATH wins where it has one
+    monkeypatch.setattr(train.shutil, "which", lambda name: None)
+    monkeypatch.setattr(train, "_WSL_NVIDIA_SMI", str(tmp_path / "missing"))
+    assert train._nvidia_smi() == "nvidia-smi"                    # neither: the call fails, "busy"
+
+
 @pytest.mark.skipif(os.name == "nt", reason="the deferred round follows a SIGTERM, which is POSIX")
 def test_preempt_interrupts_a_waiting_round_before_the_runtime_starts(tmp_path, monkeypatch):
     # The next launch (rookery waking the profile) must get the GPU back from a round still waiting or

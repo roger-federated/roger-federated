@@ -18,7 +18,7 @@ runtime back for one either (rookery gives llama-server two minutes to answer he
 hands the round to a detached process (spawn_later) that trains once the GPU has stayed idle, and the
 next roger launch interrupts it (preempt) before starting its runtime.
 """
-import glob, json, os, signal, subprocess, sys, time
+import glob, json, os, shutil, signal, subprocess, sys, time
 
 from roger.federated import CLIENT_VERSION, UPDATE_CMD, transport
 from roger.runtime import adapter, capture, grader, notice
@@ -198,11 +198,23 @@ def _holder() -> tuple[bool, int | None]:
             return True, int(pid) if pid.isdigit() else None
 
 
+_WSL_NVIDIA_SMI = "/usr/lib/wsl/lib/nvidia-smi"
+
+
+def _nvidia_smi() -> str:
+    """nvidia-smi, also where a service's minimal PATH misses it: WSL keeps it in /usr/lib/wsl/lib, and
+    systemd units (rookery's included) run with only /usr/bin and friends."""
+    found = shutil.which("nvidia-smi")
+    if found is None and os.access(_WSL_NVIDIA_SMI, os.X_OK):
+        return _WSL_NVIDIA_SMI
+    return found or "nvidia-smi"
+
+
 def _gpu_idle() -> bool:
     """No compute process on any GPU. Unknown counts as busy: training next to a runtime would take
     the VRAM it needs."""
     try:
-        r = subprocess.run(["nvidia-smi", "--query-compute-apps=pid", "--format=csv,noheader"],
+        r = subprocess.run([_nvidia_smi(), "--query-compute-apps=pid", "--format=csv,noheader"],
                            capture_output=True, text=True, timeout=20)
     except (OSError, subprocess.TimeoutExpired):
         return False
