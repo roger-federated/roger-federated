@@ -21,6 +21,18 @@ def wants(method: str, path: str) -> bool:
     return method == "POST" and path.split("?", 1)[0].rstrip("/").endswith(_CHAT_SUFFIXES)
 
 
+# The output caps of the chat, Responses, legacy-completions and llama.cpp-native APIs.
+_CAP_KEYS = ("max_tokens", "max_completion_tokens", "max_output_tokens", "n_predict")
+
+
+def is_probe(req: dict) -> bool:
+    """A request capped at one generated token is a liveness check, not a conversation: supervisors
+    send one every minute (rookery's inference canary is `"hi"` with `max_tokens: 1`). Saved, each
+    would be self-graded 0 and fill the training rounds."""
+    caps = [req[k] for k in _CAP_KEYS if isinstance(req.get(k), int) and not isinstance(req.get(k), bool)]
+    return any(0 <= c <= 1 for c in caps)
+
+
 def messages_dir(provider: str) -> str:
     return os.path.join(state_dir(), "messages", provider)
 
@@ -180,6 +192,8 @@ def make_sink(provider: str, on_record: Callable[[str, dict], None] | None = Non
             return
         if not isinstance(req, dict):
             return                                               # nothing chat-shaped to keep
+        if is_probe(req):
+            return                                               # a health check, relayed but not kept
         resp, streamed = assemble(content_type, response)
         record = {
             "ts": datetime.now(timezone.utc).isoformat(),

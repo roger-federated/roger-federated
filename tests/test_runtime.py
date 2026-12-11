@@ -222,6 +222,28 @@ def test_passthrough_is_byte_exact_and_uncaptured(stack):
     assert _files(msgs) == []
 
 
+def test_one_token_probe_is_relayed_but_not_captured(stack):
+    base, _, msgs = stack
+    canary = {"model": "m", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 1}  # rookery's
+    r = httpx.post(base + "/v1/chat/completions", json=canary)
+    assert r.status_code == 200 and r.json()["choices"][0]["message"]["content"] == "Hello"
+    r = httpx.post(base + "/v1/chat/completions", json={**canary, "max_tokens": 2})
+    assert r.status_code == 200
+    for _ in range(50):
+        if _files(msgs):
+            break
+        time.sleep(0.05)
+    kept = [json.loads(f.read_text())["request"]["max_tokens"] for f in _files(msgs)]
+    assert kept == [2]
+
+
+def test_is_probe():
+    assert capture.is_probe({"max_tokens": 1}) and capture.is_probe({"max_completion_tokens": 0})
+    assert capture.is_probe({"max_output_tokens": 1}) and capture.is_probe({"n_predict": 1})
+    assert not capture.is_probe({}) and not capture.is_probe({"max_tokens": 2})
+    assert not capture.is_probe({"n_predict": -1}) and not capture.is_probe({"max_tokens": True})
+
+
 def test_stream_relays_live_and_is_captured_assembled(stack):
     base, _, msgs = stack
     req = {"model": "m", "stream": True, "messages": [{"role": "user", "content": "hi"}]}
