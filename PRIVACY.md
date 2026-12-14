@@ -32,10 +32,11 @@ When a user calls `/contribute` to upload a gradient update, the following proto
 - `model_id`: identifier of the base model the update applies to
 - Round identifier
 - Masked gradient share: a cryptographic secret-share of the user's local gradient update (one LoRA factor of it), produced via secure multi-party computation (Bonawitz-style X25519 key exchange and SHAKE-based pairwise masking)
+- During the bootstrap phase only (via `/contribute_dp`): the user's individual gradient update (one LoRA factor), clipped and noised but not masked (see Section 7)
 
 ### What Is Explicitly Not Collected (best effort)
 - Raw conversation or session content from the user's machine
-- Unencrypted model weights, deltas, or unmasked gradient contributions from individual users
+- Unencrypted model weights, deltas, or unmasked gradient contributions from individual users, except the noised bootstrap uploads described above
 - Any account, identity, or authentication data (no user accounts, no email collection, no login system)
 - Analytics or telemetry beyond the access-log fields above
 
@@ -47,7 +48,7 @@ When a user calls `/contribute` to upload a gradient update, the following proto
 
 ### Protocol Payload Data
 **Purpose:** aggregating gradient contributions from multiple users into a shared community model update, which is then made available to all clients.  
-**Legal Basis (GDPR Article 6(1)(f)):** Legitimate interest — not consent. Federated gradient contribution is enabled by default and can be turned off in the local configuration (opt-out), rather than requiring an affirmative opt-in. Under Article 4(11) and Article 7 GDPR and Recital 32 ("[s]ilence, pre-ticked boxes or inactivity should not ... constitute consent"), a default-on setting does not meet the bar for valid consent; this reading is reinforced by EDPB Guidelines 05/2020 on consent and the CJEU's Planet49 judgment (C-673/17), both of which treat pre-set defaults requiring an opt-out as invalid. This processing therefore relies on the legitimate interest of the controller and the contributing community in producing a shared model update, necessity being limited to masked, individually non-reconstructable gradient shares (Section 7), balanced by the mitigations in Section 7 (secure aggregation, cohort minimums, client-side PII filtering, differential-privacy cold start) and by your unconditional right to object at any time by disabling federation in your local configuration (Section 8, Article 21) — at least as easy as withdrawing consent would be under Article 7(3).
+**Legal Basis (GDPR Article 6(1)(f)):** Legitimate interest — not consent. Federated gradient contribution is enabled by default and can be turned off in the local configuration (opt-out), rather than requiring an affirmative opt-in. Under Article 4(11) and Article 7 GDPR and Recital 32 ("[s]ilence, pre-ticked boxes or inactivity should not ... constitute consent"), a default-on setting does not meet the bar for valid consent; this reading is reinforced by EDPB Guidelines 05/2020 on consent and the CJEU's Planet49 judgment (C-673/17), both of which treat pre-set defaults requiring an opt-out as invalid. This processing therefore relies on the legitimate interest of the controller and the contributing community in producing a shared model update, necessity being limited to masked gradient shares and, during bootstrap only, clipped and noised individual updates (Section 7), balanced by the mitigations in Section 7 (secure aggregation, cohort minimums, client-side PII filtering, differential-privacy cold start) and by your unconditional right to object at any time by disabling federation in your local configuration (Section 8, Article 21) — at least as easy as withdrawing consent would be under Article 7(3).
 
 Providing this data is not a statutory or contractual requirement (Article 13(2)(e)): federated contribution is entirely optional, and roger's other functionality works without it. Access log fields (e.g. your IP address) are an unavoidable technical consequence of making any HTTP request to the server; if you do not want that data processed, do not connect to this server (a self-hosted federation server, operated under its own controller, is an alternative — see the introductory note above).
 
@@ -72,9 +73,9 @@ The default federation server is hosted in Scaleway's Amsterdam data center (nl-
 The following technical safeguards protect the data processed by the federation server:
 
 - **Secure aggregation:** Individual masked contributions are cryptographically secret-shared via Bonawitz-style secure aggregation (X25519 key exchange + SHAKE-based pairwise masking). The server cannot decrypt an individual contribution; only the cryptographically combined aggregate of contributions from a cohort is decrypted and processed.
-- **Cohort minimums:** A round is aggregated only if at least k_min contributors (typically 3 or higher) have participated. No round is aggregated from a single contributor or a sub-threshold cohort, preventing trivial attribution of updates to individuals.
+- **Cohort minimums:** A round is aggregated only if at least k_min contributors (typically 3 or higher) have participated. Outside bootstrap, no round is aggregated from a single contributor or a sub-threshold cohort, preventing trivial attribution of updates to individuals.
 - **Client-side privacy filter:** Before any local gradient is computed, a client-side privacy filter anonymizes personally identifiable information in the user's session data by swapping it for consistent surrogate values at the token level. This runs entirely on the user's machine, before any network call, reducing the amount of PII that reaches the training process.
-- **Cold-start differential privacy:** During the bootstrap phase before sufficient contributors are online for full secure aggregation, updates are processed through a differential-privacy-style noised mechanism rather than unprotected secure aggregation.
+- **Cold-start differential privacy:** During the bootstrap phase before sufficient contributors are online for full secure aggregation, each client uploads its update individually and unmasked, protected only by clipping (L2 norm 1.0) and Gaussian noise (σ = 0.3 × the update's RMS). This noise is a fixed obfuscation, not formal differential privacy: no ε/δ guarantee is given, and the server can see each bootstrap upload on its own.
 - **TLS in transit:** All communication between client and server is encrypted in transit using TLS.
 - **Encryption at rest:** The storage backend (S3) encrypts data at rest.
 
