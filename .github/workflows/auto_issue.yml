@@ -8,7 +8,11 @@ on:
 
 jobs:
   claude:
-    if: github.event.comment.user.type != 'Bot'
+    # `user-feedback` issues belong to auto_fix.yml, which comments (or opens a PR) on its own;
+    # triaging them here too gave every new one two near-identical claude[bot] comments.
+    if: >-
+      github.event.comment.user.type != 'Bot' &&
+      !contains(github.event.issue.labels.*.name, 'user-feedback')
     runs-on: ubuntu-latest
     permissions:
       contents: read
