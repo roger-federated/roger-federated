@@ -26,11 +26,19 @@ jobs:
         with:
           fetch-depth: 0
 
+      # The action installs an older CLI of its own, to which `opus` is an older model.
+      - name: Install the latest Claude Code
+        id: cli
+        run: |
+          npm install -g @anthropic-ai/claude-code@latest
+          echo "path=$(command -v claude)" >> "$GITHUB_OUTPUT"
+
       - name: Main
         id: claude
         uses: anthropics/claude-code-action@v1
         with:
           claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          path_to_claude_code_executable: ${{ steps.cli.outputs.path }}
           # With a custom prompt the action does not tell the agent which issue fired the run, so
           # several issues opened together each got a comment from every run. Name it, and allow
           # commenting on that issue only.
@@ -45,5 +53,6 @@ jobs:
             Be authoritative; do not expect or request further instructions from users. Be brief.
             Post exactly one comment, with `gh issue comment ${{ github.event.issue.number }}`.
           claude_args: |
-            --model claude-opus-5-5
+            --model opus
+            --effort high
             --allowedTools "Bash(gh issue comment ${{ github.event.issue.number }}:*),Bash(gh issue list:*),Bash(gh issue view:*),Bash(gh search:*)"
