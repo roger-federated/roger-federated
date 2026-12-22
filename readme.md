@@ -179,3 +179,9 @@ Deferred:
 - [ ] Dynalang-style world model for embedded state roll-forward.
 - [ ] Centrally coordinated ground-truth gradient injection.
 - [ ] Automatic git worktrees for parallel subagent isolation.
+
+![](assets/divider.PNG)
+
+## License
+
+[Apache-2.0](LICENSE)
