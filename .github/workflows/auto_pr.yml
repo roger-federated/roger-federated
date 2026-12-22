@@ -32,6 +32,7 @@ jobs:
         uses: anthropics/claude-code-action@v1
         with:
           claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          # With a CLI of our own the action no longer defaults to auto mode; claude_args sets it.
           path_to_claude_code_executable: ${{ steps.cli.outputs.path }}
           # Commit as the Actions bot, not claude[bot] (the action's default), like auto_fix.yml.
           bot_name: "github-actions[bot]"
@@ -52,4 +53,5 @@ jobs:
           claude_args: |
             --model opus
             --effort high
+            --permission-mode auto
             --allowedTools "Bash(gh pr diff:*),Bash(gh pr view:*),Bash(gh pr comment:*),Bash(gh pr review:*),Bash(git diff:*),Bash(git log:*),Bash(git add:*),Bash(git commit:*),Bash(git push:*)"
