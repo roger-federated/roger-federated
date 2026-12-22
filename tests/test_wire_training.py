@@ -57,6 +57,18 @@ def test_contribute_factor_bootstrap_noises_and_clips(monkeypatch):
     assert float(t.norm()) < 3 * fed_client.CLIP_NORM
 
 
+def test_bootstrap_noise_stays_within_the_servers_norm_bound(monkeypatch):
+    sent = []
+    monkeypatch.setattr(transport, "contribute_dp", lambda url, blob: sent.append(blob) or "ok")
+    torch.manual_seed(0)
+    big = {_KEY: torch.randn(2048, 16)}                         # realistic size: the noise norm concentrates
+    for _ in range(50):
+        fed_client.contribute_factor("http://x", big, _BASE, 0, "tiny", mode="bootstrap")
+    norms = [float(delta_mod.from_bytes(b)[0][_KEY].norm()) for b in sent]
+    assert max(norms) <= fed_client.CLIP_NORM                   # the server's dp_fold voids anything above
+    assert min(norms) > 0.97 * fed_client.CLIP_NORM             # and little of the update is given up
+
+
 # --- conversations on disk -----------------------------------------------------------------
 
 def _write(d, name, msgs, reply, served="m.gguf", scores=None, signals=None):

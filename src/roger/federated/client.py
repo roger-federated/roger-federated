@@ -26,6 +26,10 @@ CLIP_NORM = 1.0
 # the weight-space noise is exactly Gaussian; z=0.3 → 18% noise power (~42% amplitude) in the factor.
 DP_Z = 0.3
 
+# The noise adds to the norm (×√(1+z²) ≈ 1.044), and the server voids a bootstrap upload above CLIP_NORM;
+# so clip lower first. 0.95 lands at ≈ 0.99, the rest being slack for the noise norm's random spread.
+BOOTSTRAP_CLIP = 0.95 * CLIP_NORM
+
 
 def _pack(masked: torch.Tensor, spec: list, compat: str, model_id: str, round_id: str,
           token: str, stamp: dict) -> bytes:
@@ -60,7 +64,7 @@ def contribute_factor(url: str, update: dict, base: dict, epoch: int, model_id: 
       the map Δ ↦ Δ·A linear, so the weight-space noise is exactly Gaussian.
     busy: quantize + mask against the sealed cohort; dropped if the cohort sealed in a later epoch,
       since the server would void it anyway."""
-    update = _clip_factor(update, CLIP_NORM)
+    update = _clip_factor(update, BOOTSTRAP_CLIP if mode == "bootstrap" else CLIP_NORM)
     stamp = {"base": delta_mod.base_to_json(base), "epoch": str(epoch)}
     if mode == "bootstrap":
         noisy = {}
