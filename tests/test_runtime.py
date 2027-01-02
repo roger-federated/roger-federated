@@ -114,6 +114,7 @@ class _Upstream(BaseHTTPRequestHandler):
     gate = threading.Event()
     evals: list = []                 # bodies of self-eval requests received
     eval_mode = "ok"                 # "ok" | "flaky" (the first answer isn't JSON) | "garbage" (none is)
+    outcome: str | None = "verified"  # the label answered when one is asked for; None: left out
 
     def log_message(self, *_): pass
 
@@ -155,6 +156,8 @@ class _Upstream(BaseHTTPRequestHandler):
             if asked:                                    # one per forced reply_N, alternating labels
                 verdict["reactions"] = {k: ("pushed_back" if n % 2 == 0 else "confirmed")
                                         for n, k in enumerate(asked["properties"])}
+            if "outcome" in req["response_format"]["json_schema"]["schema"]["properties"] and self.outcome:
+                verdict["outcome"] = self.outcome
             bad = self.eval_mode == "garbage" or (self.eval_mode == "flaky" and len(self.evals) == 1)
             content = "not json" if bad else json.dumps(verdict)
             self._json(200, {"object": "chat.completion", "model": "m",
@@ -186,6 +189,7 @@ def _stack(tmp_path, monkeypatch, request_model=None):
     _Upstream.gate.clear()
     _Upstream.evals = []
     _Upstream.eval_mode = "ok"
+    _Upstream.outcome = "verified"
     up = ThreadingHTTPServer(("127.0.0.1", 0), _Upstream)
     threading.Thread(target=up.serve_forever, daemon=True).start()
     pub = dialect.free_port()
@@ -314,6 +318,24 @@ def test_step_rewards_credit_results_to_the_turn_that_called_them():
              {"type": "function_call_output", "call_id": "b", "output": "Permission denied"}]
     assert signals.step_rewards(items) == {"1": pytest.approx(-signals.W_EXIT - signals.W_ERROR)}
     assert signals.step_rewards("plain prompt") == {} and signals.step_rewards(None) == {}
+
+
+def test_last_failure_is_the_last_steps_error_part_without_its_rejections():
+    call = {"role": "assistant", "content": None, "tool_calls": [{"id": "a"}]}
+    rejected = "Command rejected by user: rm x"
+
+    def part(*steps):                                    # one list of tool results per step
+        msgs = [{"role": "user", "content": "go"}]
+        for results in steps:
+            msgs += [call, *({"role": "tool", "content": r} for r in results)]
+        return signals.last_failure(signals.step_rewards(msgs), msgs)
+    assert part(["ok"]) == 0.0 and signals.last_failure({}, None) == 0.0
+    assert part(["Error: x"], ["exit 1\nnot found"], ["ok"]) == pytest.approx(-signals.W_EXIT - signals.W_ERROR)
+    assert part(["Error: x", rejected]) == pytest.approx(-signals.W_ERROR)       # same step: the rejection stays
+    assert part(["Error: x"], [rejected]) == 0.0         # the last step only, whatever came before it
+    # at the -1 clamp: four rejections fill it alone, three leave 0.1 of the 0.2 to the failure
+    assert part([rejected] * 4 + ["exit 1\nnot found"]) == 0.0
+    assert part([rejected] * 3 + ["exit 1\nnot found"]) == pytest.approx(-0.1)
 
 
 def test_capture_records_tool_signals(stack):
@@ -906,21 +928,84 @@ def test_grade_reads_the_users_reactions_per_answered_reply(stack, tmp_path):
         res = grader.grade(c, f"http://127.0.0.1:{backend_port}", entry)
     (sent,) = _Upstream.evals
     schema = sent["response_format"]["json_schema"]["schema"]
-    # labelled before the model argues about its own work, from a closed set
-    assert list(schema["properties"]) == ["reactions", "reasoning", "scores"]
-    assert schema["required"] == ["reactions", "reasoning", "scores"]
+    # labelled before the model argues about its own work, from a closed set (a tool ran: outcome as well)
+    assert list(schema["properties"]) == ["reactions", "outcome", "reasoning", "scores"]
+    assert schema["required"] == ["reactions", "outcome", "reasoning", "scores"]
     assert schema["properties"]["reactions"]["required"] == ["reply_1", "reply_2"]
     assert schema["properties"]["reactions"]["properties"]["reply_1"]["enum"] == list(grader.REACTIONS)
     ask = sent["messages"][-1]["content"]
-    assert ask.startswith(grader.REACTION_ASK) and ask.endswith(grader.ASK)      # reactions asked first
+    assert ask.startswith(grader.REACTION_ASK) and ask.endswith(grader.OUTCOME_ASK + grader.ASK)   # labels first
     assert 'reply_1: the user answered "no, it still crashes"' in ask            # whitespace collapsed
     assert 'reply_2: the user answered "works, thanks!"' in ask
     assert "still fails" in grader.REACTION_ASK                                  # a repeated failure is pushback
-    assert sent["max_tokens"] == grader.MAX_TOKENS + 32
+    assert sent["max_tokens"] == grader.MAX_TOKENS + 48
     # credited to the assistant message the user answered (the run's last one, not the tool-calling one),
     # keyed by message index like tool_signals, labels mapped to -1/0/1
     assert res["reactions"] == {"4": -1.0, "6": 1.0}
-    assert json.loads(path.read_text())["self_eval"]["reactions"] == res["reactions"]
+    assert res["outcome"] == "verified"
+    assert json.loads(path.read_text())["self_eval"] == res
+
+
+def test_ask_says_the_closing_message_is_no_evidence():
+    assert "closing message is a claim, not evidence" in grader.ASK
+    assert "plainly reported is not negative on accuracy, a false claim of success is" in grader.ASK
+
+
+def _tool_entry(tmp_path):
+    history = [{"role": "user", "content": "count the errors"},
+               {"role": "assistant", "content": None, "tool_calls": [{"id": "1"}]},
+               {"role": "tool", "tool_call_id": "1", "content": "wrote 9"}]
+    path = tmp_path / "conv.json"
+    path.write_text(json.dumps(_rec(history, "Done, 9 errors.")))
+    return path, {"path": str(path), "endpoint": "/v1/chat/completions"}
+
+
+def test_grade_labels_the_outcome_of_a_tool_using_chat(stack, tmp_path):
+    _, backend_port, _ = stack
+    _Upstream.outcome = "false_claim"
+    path, entry = _tool_entry(tmp_path)
+    with httpx.Client() as c:
+        res = grader.grade(c, f"http://127.0.0.1:{backend_port}", entry)
+    (sent,) = _Upstream.evals
+    schema = sent["response_format"]["json_schema"]["schema"]
+    assert list(schema["properties"]) == schema["required"] == ["outcome", "reasoning", "scores"]
+    assert schema["properties"]["outcome"] == {
+        "type": "string", "enum": ["verified", "unverified", "reported_failure", "false_claim"]}
+    ask = sent["messages"][-1]["content"]
+    assert ask == grader.OUTCOME_ASK + grader.ASK and all(f"{o} if " in ask for o in grader.OUTCOMES)
+    assert sent["max_tokens"] == grader.MAX_TOKENS + 16
+    assert res["outcome"] == "false_claim" and "reactions" not in res
+    assert json.loads(path.read_text())["self_eval"] == res
+    assert list(grader.SCHEMA["properties"]) == ["reasoning", "scores"]          # the shared schema is untouched
+
+
+def test_grade_without_tool_results_asks_for_no_outcome(stack, tmp_path):
+    _, backend_port, _ = stack
+    path = tmp_path / "conv.json"
+    path.write_text(json.dumps(_rec([{"role": "user", "content": "hi"}, {"role": "assistant", "content": "hey"},
+                                     {"role": "user", "content": "thanks"}])))
+    with httpx.Client() as c:
+        res = grader.grade(c, f"http://127.0.0.1:{backend_port}", {"path": str(path),
+                                                                   "endpoint": "/v1/chat/completions"})
+    (sent,) = _Upstream.evals
+    assert list(sent["response_format"]["json_schema"]["schema"]["properties"]) == ["reactions", "reasoning", "scores"]
+    assert grader.OUTCOME_ASK not in sent["messages"][-1]["content"]
+    assert sent["max_tokens"] == grader.MAX_TOKENS + 16
+    assert "outcome" not in res and res["reactions"] == {"1": -1.0}
+
+
+def test_grade_unknown_outcome_is_unverified_and_a_missing_one_is_asked_again(stack, tmp_path):
+    _, backend_port, _ = stack
+    _, entry = _tool_entry(tmp_path)
+    with httpx.Client() as c:
+        _Upstream.outcome = "great success"                                      # the runtime ignored the grammar
+        res = grader.grade(c, f"http://127.0.0.1:{backend_port}", entry)
+        assert res["outcome"] == "unverified" and res["attempts"] == 1
+        _Upstream.evals.clear()
+        _Upstream.outcome = None
+        res = grader.grade(c, f"http://127.0.0.1:{backend_port}", entry)
+    assert len(_Upstream.evals) == grader.ATTEMPTS and res["error"].startswith("KeyError")
+    assert "scores" not in res
 
 
 def test_grade_asks_the_adapter_the_relay_retargets_to(stack):

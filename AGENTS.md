@@ -49,18 +49,21 @@
   form** (contract in `federated/delta.py` docstring), which `roger-server` now serves. **Automatic
   training round** (`runtime/train.py` gate, `training/wire_trainer.py` torch half): after the runtime exits
   (VRAM free), once ≥ `train_every` graded conversations for the served model exist (newest capture file of
-  each chat, deduped by prefix; captures carry `served_model`), it trains in the foreground (Ctrl-C skips) on
+  each chat, deduped by prefix; captures carry `served_model`; an `unverified` tool chat without a nonzero
+  user reaction is unknown, not bad, so it is neither trained on nor counted), it trains in the foreground (Ctrl-C skips) on
   the model loaded *without download* — llama-server's GGUF via transformers `gguf_file=` (gemma-4 needs a
   transformers with the gemma4 GGUF processor: on main, not in 5.17.0), vllm's HF cache `local_files_only`, an MLX quant (vllm-metal on Apple silicon) via `mx.dequantize` →
   text-only CausalLM (`wire_trainer._load_mlx`; `mlx` dep on darwin-arm64) —
   and uploads to exactly ONE federation (first in `federations` order that trains the model; only its global is
-  attached for training, at scale 1 — while inference attaches all globals concatenated, each at 1/N); accepted ⇒ the conversation files (+ superseded prefixes) are
-  deleted. **Factor contract (RoLoRA, mirrors roger-server):** each epoch trains one factor (`/status`
+  attached for training, at scale 1 — while inference attaches all globals concatenated, each at 1/N); accepted ⇒ the conversation files (+ superseded prefixes,
+  + the unknown chats left out of the round) are deleted. **Factor contract (RoLoRA, mirrors roger-server):** each epoch trains one factor (`/status`
   `phase`) against the other frozen; the trained adapter IS the global (or derived `init_A`, B=0 cold),
   per-module rank `delta.rank_for`, canonical module keys `base_model.model.model.layers.N…` (text decoder
   only), upload = the phase factor's Δ stamped `base`/`epoch` (`client.contribute_factor`: masked, or
   DP-noised on the factor in bootstrap), `secure_agg.SCALE` = 2²². Episodes: chat template re-rendered, each
-  assistant turn located by a prefix probe; return = mean(self_eval scores) + mean(self_eval reactions) + Σ tool_signals; old log-probs
+  assistant turn located by a prefix probe; return = mean(self_eval scores) + mean(self_eval reactions) + Σ tool_signals,
+  adjusted by `self_eval.outcome` (`reported_failure` waives the last failed step's error/exit-code part,
+  `signals.last_failure`, never a rejection; `false_claim` costs `W_FALSE_CLAIM` = 0.5); old log-probs
   recomputed (no-grad) since the wire has none.
 - **Self-evaluation over the wire (`runtime/grader.py`).** The reward source is the model's own
   end-of-session grade (reason-then-force: let it reason, then force the schema). The wrapper chains
@@ -80,8 +83,14 @@
   inside a third-party client: each assistant message the user directly answered is
   quoted in the request (`REACTION_ASK`, snippet of the answer) and forced as a `reactions.reply_N` label
   (pushed_back/neutral/confirmed) BEFORE `reasoning`, judged from the user's words only; stored as
-  `self_eval.reactions` {message index: -1/0/1} (same keys as `tool_signals`). No answered replies ⇒ the
-  bare ASK/SCHEMA. An unparseable answer or a 5xx is asked for once more (`ATTEMPTS`); a 4xx is not.
+  `self_eval.reactions` {message index: -1/0/1} (same keys as `tool_signals`). `ASK` tells the
+  grader that its closing message is a claim and only tool results and the user's words are evidence. So
+  that a confident but wrong "done" isn't paid for and an honest "I couldn't" isn't punished, a chat whose
+  history holds a `role: "tool"` message also gets ONE forced `outcome` label (`OUTCOME_ASK`; after
+  `reactions`, BEFORE `reasoning`): verified/unverified/reported_failure/false_claim, stored as
+  `self_eval.outcome` (outside the enum ⇒ unverified; files graded before the label have none and are
+  treated as before). **The label has NOT yet been checked on gemma-4-E2B with paired sessions** (same error,
+  honest stop vs. false claim). No answered replies and no tool results ⇒ the bare ASK/SCHEMA. An unparseable answer or a 5xx is asked for once more (`ATTEMPTS`); a 4xx is not.
   Failures land as `self_eval.error`, and the conversation is not graded again. Because of the
   Ctrl-C ordering the runtime child runs in its **own process group** (`start_new_session` /
   `CREATE_NEW_PROCESS_GROUP`) and gets the interrupt from roger after grading; a second Ctrl-C skips.
@@ -161,7 +170,8 @@
   embeddings in the harness and it rules out anything but the rendered transcript now.
 - Rewards = the model's own self-evaluation in [-1,1] per metric (the terminal reward, broadcast over the
   conversation's steps) + the user's reactions to the replies they answered + verifiable per-step signals
-  read off the tool results (nonzero exit codes, error strings, rejections). No external LLM-as-judge.
+  read off the tool results (nonzero exit codes, error strings, rejections), adjusted by the self-graded
+  `outcome` of a tool-using chat (an honest failure report, a false claim). No external LLM-as-judge.
 - **Nothing is reconstructed that the wire can carry.** The behaviour log-probs are recomputed in one
   no-grad pass at the round's starting weights rather than guessed at, and each assistant turn's token
   span is found by a prefix probe against the model's own chat template rather than by hardcoded tags.

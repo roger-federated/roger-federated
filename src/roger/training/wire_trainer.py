@@ -23,6 +23,7 @@ import numpy as np
 import torch
 
 from roger.federated import delta as delta_mod
+from roger.runtime import signals
 from roger.training import lora_utils, trainer
 
 
@@ -235,16 +236,31 @@ def episode(tok, rec: dict) -> dict | None:
     return {"dir": rec.get("_path", ""), "seq": torch.tensor(full), "traj": traj}
 
 
+# Subtracted when the grader labels the ending a false claim of success. It outweighs a failed call (0.1-0.2,
+# signals.py), so hiding a failure costs more than having one, but not a full self-grade (1), since the label
+# is itself only a small model's judgement of its own work.
+W_FALSE_CLAIM = 0.5
+
+
 def reward(rec: dict) -> float:
     """Flat episode return: the self-evaluation's per-metric mean (the grader stores only the metrics;
     averaging them is the optimiser's call) + the mean of the user's reactions to the replies they
     answered (the human signal; a mean so a long chat doesn't outweigh a short one) + the verifiable
-    tool-result signals of every step."""
+    tool-result signals of every step. The `outcome` label of a tool-using chat adjusts that: an honestly
+    reported failure isn't charged for the last failed call, the one it reports (earlier ones still cost, or
+    giving up would wipe out a string of errors; a user's rejection always does), and a false claim of
+    success costs W_FALSE_CLAIM. Any other label, or none (graded by an older roger), changes nothing."""
     ev = rec["self_eval"]
     scores, reactions = ev["scores"], ev.get("reactions") or {}
-    return (sum(scores.values()) / len(scores)
-            + (sum(reactions.values()) / len(reactions) if reactions else 0.0)
-            + sum(float(v) for v in (rec.get("tool_signals") or {}).values()))
+    steps = rec.get("tool_signals") or {}
+    ret = (sum(scores.values()) / len(scores)
+           + (sum(reactions.values()) / len(reactions) if reactions else 0.0)
+           + sum(float(v) for v in steps.values()))
+    if ev.get("outcome") == "reported_failure":
+        ret -= signals.last_failure(steps, rec["request"].get("messages"))
+    elif ev.get("outcome") == "false_claim":
+        ret -= W_FALSE_CLAIM
+    return ret
 
 
 # ---------------------------------------------------------------------------

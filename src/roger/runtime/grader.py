@@ -26,6 +26,13 @@ is graded again at its new end.
 The reactions are named labels, forced BEFORE `reasoning`: as a bare -1..1 number emitted after the
 model had argued its own work was good, a small model scored pushback +1 (gemma-4-E2B did on every
 pushback chat in an external test), handing the worst chats the maximum return.
+
+A conversation that used tools gets one more forced label, `outcome`, before `reasoning` for the same
+reason: does anything in the chat back the final reply? A confident "done" over successful but wrong calls
+leaves no tool signal, so the scores alone would pay for confidence, and an honest "I couldn't" could score
+below it. The optimiser acts on the label (training/wire_trainer.reward), and the training gate leaves out
+`unverified` chats nobody reacted to (runtime/train.py). Not yet checked: whether gemma-4-E2B tells the
+labels apart on paired sessions (same error, honest stop vs. false claim).
 """
 import json, sys, threading, time
 from datetime import datetime, timezone
@@ -40,7 +47,9 @@ METRICS = {"efficiency": "how directly you reached the goal, with very few waste
            "completeness": "how fully the result covers what was asked"}
 ASK = ("Grade honestly how well you completed the task in the conversation above, one score per criterion: "
        + "; ".join(f"{m}: {d}" for m, d in METRICS.items()) + ". For each: 1 for a clean, fully-correct "
-       "solve, around 0 for partial or clumsy, negative if you largely failed.")
+       "solve, around 0 for partial or clumsy, negative if you largely failed. Your closing message is a "
+       "claim, not evidence: only tool results and the user's words are evidence. Accuracy also covers what "
+       "you reported: a failure you plainly reported is not negative on accuracy, a false claim of success is.")
 # "still fails" and frustration are named: without them, "Ugh, the third time, it still crashes" was read as
 # moving on (gemma-4-E2B, every repeat).
 REACTION_ASK = ("Before grading, judging only from the user's own words and not from how good you think your "
@@ -49,6 +58,13 @@ REACTION_ASK = ("Before grading, judging only from the user's own words and not 
                 "corrected you, objected, complained, or had to repeat or rephrase their request; confirmed if "
                 "they said it worked or thanked you; neutral if they simply moved on. The replies they answered: ")
 REACTIONS = {"pushed_back": -1.0, "neutral": 0.0, "confirmed": 1.0}   # label → stored reaction
+OUTCOMES = {"verified": "tool results or the user's words show that the final reply is right",
+            "unverified": "nothing in the conversation checks the final reply",
+            "reported_failure": "the final reply plainly says that the task could not be done",
+            "false_claim": "the final reply claims success, but the evidence contradicts it or the work was not done"}
+OUTCOME_ASK = ("Before grading, label the outcome of your final reply, judging only from the tool results and the "
+               "user's words and not from how confident the reply sounds: "
+               + "; ".join(f"{o} if {d}" for o, d in OUTCOMES.items()) + ". ")
 SNIPPET = 160       # chars of each user answer quoted in the request, enough to tell the replies apart
 IDLE_S = 300        # a conversation nobody has extended for this long is over
 TICK_S = 15
@@ -134,22 +150,27 @@ def _answered(msgs: list) -> list[tuple[int, str]]:
 
 
 def _prompt(rec: dict) -> tuple[str, dict, list[int]]:
-    """(ask, schema, answered-reply indices) for one conversation. Without answered replies it is
-    exactly ASK + SCHEMA; otherwise the reaction request comes before ASK and a `reactions` object with
-    one forced `reply_N` label per answered reply is put before `reasoning`."""
-    answered = _answered(rec["request"].get("messages") or [])
-    if not answered:
-        return ASK, SCHEMA, []
-    quotes = "; ".join(f'reply_{n}: the user answered "{" ".join(text.split())[:SNIPPET]}"'
-                       for n, (_, text) in enumerate(answered, 1))
-    names = [f"reply_{n}" for n in range(1, len(answered) + 1)]
-    schema = json.loads(json.dumps(SCHEMA))
-    reactions = {"type": "object",
-                 "properties": {k: {"type": "string", "enum": list(REACTIONS)} for k in names},
-                 "required": names, "additionalProperties": False}
-    schema["properties"] = {"reactions": reactions, **schema["properties"]}
-    schema["required"].insert(0, "reactions")
-    return REACTION_ASK + quotes + ". " + ASK, schema, [i for i, _ in answered]
+    """(ask, schema, answered-reply indices) for one conversation. Without answered replies or tool
+    results it is exactly ASK + SCHEMA. Otherwise each label's request comes before ASK, and its property
+    before `reasoning`: a `reactions` object with one forced `reply_N` label per answered reply, then the
+    `outcome` label if the conversation used tools."""
+    msgs = rec["request"].get("messages") or []
+    answered = _answered(msgs)
+    ask, forced = "", {}
+    if answered:
+        quotes = "; ".join(f'reply_{n}: the user answered "{" ".join(text.split())[:SNIPPET]}"'
+                           for n, (_, text) in enumerate(answered, 1))
+        names = [f"reply_{n}" for n in range(1, len(answered) + 1)]
+        ask += REACTION_ASK + quotes + ". "
+        forced["reactions"] = {"type": "object",
+                               "properties": {k: {"type": "string", "enum": list(REACTIONS)} for k in names},
+                               "required": names, "additionalProperties": False}
+    if any(m.get("role") == "tool" for m in msgs):        # no tool results: nothing on the wire could verify it
+        ask += OUTCOME_ASK
+        forced["outcome"] = {"type": "string", "enum": list(OUTCOMES)}
+    schema = {**SCHEMA, "properties": {**forced, **SCHEMA["properties"]},
+              "required": [*forced, *SCHEMA["required"]]}
+    return ask + ASK, schema, [i for i, _ in answered]
 
 
 def _conversation(rec: dict) -> list[dict]:
@@ -172,11 +193,12 @@ def grade(client: httpx.Client, backend: str, entry: dict, model: str | None = N
         with open(entry["path"], encoding="utf-8") as f:
             rec = json.load(f)
         ask, schema, answered = _prompt(rec)
+        labelled = "outcome" in schema["properties"]
         conv = _conversation(rec)
         body = {"model": model or rec.get("model"), "messages": conv + [{"role": "user", "content": ask}],
                 "stream": False,
-                # room for the reactions after the free-text reasoning: ~16 tokens per forced property
-                "max_tokens": MAX_TOKENS + 16 * len(answered),
+                # room for the labels next to the free-text reasoning: ~16 tokens per forced property
+                "max_tokens": MAX_TOKENS + 16 * (len(answered) + labelled),
                 # a thinking model would otherwise spend the budget before the JSON (ignored elsewhere)
                 "chat_template_kwargs": {"enable_thinking": False},
                 "response_format": {"type": "json_schema",
@@ -193,6 +215,8 @@ def grade(client: httpx.Client, backend: str, entry: dict, model: str | None = N
                 # a runtime that ignored the enum: unknown labels count as neutral, not as a failed grade
                 reactions = {str(i): REACTIONS.get(obj["reactions"][f"reply_{n}"], 0.0)
                              for n, i in enumerate(answered, 1)}
+                if labelled and obj["outcome"] not in list(OUTCOMES):   # likewise: an unknown label verifies nothing
+                    obj["outcome"] = "unverified"
                 break
             except Exception:                             # bad JSON, a missing metric, a 5xx: once more
                 if attempt == ATTEMPTS:
@@ -201,6 +225,8 @@ def grade(client: httpx.Client, backend: str, entry: dict, model: str | None = N
                       graded_messages=len(conv))
         if answered:
             result["reactions"] = reactions
+        if labelled:
+            result["outcome"] = obj["outcome"]
     except Exception as e:                                # httpx errors, bad JSON, missing metric, …
         result["error"] = f"{e.__class__.__name__}: {str(e)[:200]}"
     capture.update_record(entry["path"], {"self_eval": result})

@@ -12,7 +12,7 @@ import pytest
 import torch
 
 from roger.federated import client as fed_client, delta as delta_mod, transport
-from roger.runtime import capture, train as rt_train
+from roger.runtime import capture, signals, train as rt_train
 
 
 # --- contribute_factor ---------------------------------------------------------------------
@@ -71,12 +71,12 @@ def test_bootstrap_noise_stays_within_the_servers_norm_bound(monkeypatch):
 
 # --- conversations on disk -----------------------------------------------------------------
 
-def _write(d, name, msgs, reply, served="m.gguf", scores=None, signals=None):
+def _write(d, name, msgs, reply, served="m.gguf", scores=None, signals=None, **ev):
     rec = {"endpoint": "/v1/chat/completions", "served_model": served, "request": {"messages": msgs},
            "response": {"choices": [{"message": {"role": "assistant", "content": reply}}]},
            "tool_signals": signals or {}}
     if scores is not None:
-        rec["self_eval"] = {"scores": scores}
+        rec["self_eval"] = {"scores": scores, **ev}
     path = os.path.join(d, name)
     with open(path, "w") as f:
         json.dump(rec, f)
@@ -168,6 +168,55 @@ def test_maybe_train_keeps_data_unless_accepted(msgs_dir, monkeypatch, result, a
     assert len(os.listdir(msgs_dir)) == 2
 
 
+def test_ready_leaves_out_unverified_chats_nobody_reacted_to(msgs_dir):
+    def write(n, **ev):
+        return _write(msgs_dir, f"{n}.json", [{"role": "user", "content": str(n)}], "ok", scores={"accuracy": 1.0}, **ev)
+    unknown = {write(1, outcome="unverified"), write(2, outcome="unverified", reactions={"1": 0.0})}
+    usable = {write(3, outcome="unverified", reactions={"1": 0.0, "3": -1.0}),       # the user's word settles it
+              write(4, outcome="verified"), write(5, outcome="reported_failure"), write(6, outcome="false_claim"),
+              write(7), write(8, reactions={"1": 0.0})}                              # graded before the label existed
+    _write(msgs_dir, "9.json", [{"role": "user", "content": "9"}], "ok")             # ungraded: neither
+    convs = rt_train.conversations("llama-server", "m.gguf")
+    assert {c["path"] for c in rt_train.ready(convs)} == usable
+    assert {c["path"] for c in rt_train.ready(convs, unknown=True)} == unknown
+
+
+def _unverified(msgs_dir):
+    """A two-file unverified chat: its newest file supersedes the first."""
+    u = [{"role": "user", "content": "x"}]
+    _write(msgs_dir, "8.json", u, "y")
+    _write(msgs_dir, "9.json", u + [{"role": "assistant", "content": "y"}, {"role": "user", "content": "z"}], "done",
+           scores={"accuracy": 1.0}, outcome="unverified", reactions={"1": 0.0})
+
+
+def test_unverified_chats_do_not_make_a_round_due(msgs_dir, monkeypatch):
+    from roger import config
+    calls, spawned = _gate(monkeypatch, _OK), []
+    monkeypatch.setattr(config, "load", lambda: _CFG)
+    monkeypatch.setattr(rt_train.subprocess, "Popen", lambda *a, **kw: spawned.append(a))
+    _write(msgs_dir, "1.json", [{"role": "user", "content": "a"}], "b", scores={"accuracy": 1.0})
+    _unverified(msgs_dir)
+    rt_train.maybe_train("llama-server", "m.gguf", _CFG)
+    assert "train" not in calls and len(os.listdir(msgs_dir)) == 3
+    assert rt_train.spawn_later("llama-server", "m.gguf") is False and not spawned      # the same gate
+    if os.name != "nt":                                                                 # that path is POSIX only
+        _two_ready(msgs_dir)
+        assert rt_train.spawn_later("llama-server", "m.gguf") is True and len(spawned) == 1
+
+
+@pytest.mark.parametrize("result,accepted,left", [(_OK, True, []), (_OK, False, ["1.json", "2.json", "8.json", "9.json"]),
+                                                  (RuntimeError("boom"), True, ["1.json", "2.json", "8.json", "9.json"])])
+def test_unverified_chats_are_deleted_with_an_accepted_round_only(msgs_dir, monkeypatch, result, accepted, left):
+    import io
+    calls, out = _gate(monkeypatch, result, accepted), io.StringIO()
+    _two_ready(msgs_dir)
+    _unverified(msgs_dir)
+    rt_train.maybe_train("llama-server", "m.gguf", _CFG, out=out)
+    assert calls["train"][0] == 2                              # never trained on
+    assert sorted(os.listdir(msgs_dir)) == left
+    assert ("1 whose result nothing verified" in out.getvalue()) is (not left)
+
+
 # --- the round over a tiny model --------------------------------------------------------------
 
 _TEMPLATE = ("{% for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{% endfor %}"
@@ -220,6 +269,36 @@ def test_episode_spans_are_the_assistant_turns(tiny_model):
     rec = _records(1)[0]
     rec["self_eval"]["reactions"] = {"1": -1.0, "3": 0.0}                     # mean -0.5
     assert wire_trainer.reward(rec) == pytest.approx(0.5 - 0.5 - 0.1)
+
+
+def _tool_record(outcome, *steps):
+    """Self-graded 0.5, one tool result per step, tool_signals as capture stores them."""
+    msgs = [{"role": "user", "content": "go"}]
+    for r in steps:
+        msgs += [{"role": "assistant", "content": None, "tool_calls": [{"id": "a"}]}, {"role": "tool", "content": r}]
+    return {"request": {"messages": msgs}, "tool_signals": signals.step_rewards(msgs),
+            "self_eval": {"scores": {"accuracy": 1.0, "efficiency": 0.0}, **({"outcome": outcome} if outcome else {})}}
+
+
+def test_reward_waives_the_last_failure_when_it_was_reported():
+    from roger.training.wire_trainer import reward
+    steps = ("exit 1\nboom", "ok", "Error: not found")
+    for outcome in (None, "verified", "unverified"):           # None: graded before the label existed
+        assert reward(_tool_record(outcome, *steps)) == pytest.approx(0.5 - signals.W_EXIT - signals.W_ERROR)
+    assert reward(_tool_record("reported_failure", *steps)) == pytest.approx(0.5 - signals.W_EXIT)
+    assert reward(_tool_record("reported_failure", "ok")) == pytest.approx(0.5)
+    # a rejection is the user's verdict, not a failed call: it always costs
+    both = "Command rejected by user: x\nError: nope"
+    assert reward(_tool_record("reported_failure", both)) == pytest.approx(0.5 - signals.W_CMD_REJ)
+
+
+def test_reward_charges_a_false_claim():
+    from roger.training import wire_trainer
+    rec = _tool_record("false_claim", "Error: not found")
+    assert wire_trainer.W_FALSE_CLAIM == 0.5
+    assert wire_trainer.reward(rec) == pytest.approx(0.5 - signals.W_ERROR - 0.5)
+    rec["self_eval"]["reactions"] = {"1": -1.0}                # the outcome comes on top of the reactions
+    assert wire_trainer.reward(rec) == pytest.approx(0.5 - signals.W_ERROR - 0.5 - 1.0)
 
 
 def test_train_updates_only_the_phase_factor_from_the_cold_start(tiny_model):

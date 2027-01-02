@@ -10,7 +10,10 @@ supersedes — and kept otherwise; Ctrl-C skips the round and keeps them too.
 
 A conversation is the chain of capture files one chat produced (every request re-sends the full history,
 so the newest file of a chat contains all earlier ones); it is ready once its newest file carries the
-model's self-evaluation scores (runtime/grader.py).
+model's self-evaluation scores (runtime/grader.py). A tool-using chat whose outcome is `unverified` and
+that the user didn't react to either is unknown rather than bad: a return of 0 would still be a penalty
+against the batch mean, so it is left out of the round and of the `train_every` count, and deleted along
+with the trained ones so such chats don't pile up.
 
 Under a supervisor (rookery, systemd) the runtime never exits on its own: it is stopped by a SIGTERM
 followed seconds later by a SIGKILL, too soon for a round at exit, and the next start can't hold the
@@ -56,13 +59,21 @@ def conversations(provider: str, served: str) -> list[dict]:
     return out
 
 
-def ready(convs: list[dict]) -> list[dict]:
-    """Conversations the model has graded (a failed grade stores an `error`, not scores)."""
-    return [c for c in convs if (c["record"].get("self_eval") or {}).get("scores")]
+def _unknown(ev: dict) -> bool:
+    """Nothing says whether this graded chat went well: no evidence in it, no reaction from the user.
+    Files graded before the label existed have no `outcome` and are never unknown."""
+    return ev.get("outcome") == "unverified" and not any((ev.get("reactions") or {}).values())
+
+
+def ready(convs: list[dict], unknown: bool = False) -> list[dict]:
+    """Conversations the model has graded (a failed grade stores an `error`, not scores) and that can be
+    trained on, or with `unknown` the graded ones that can't."""
+    evs = [(c, c["record"].get("self_eval") or {}) for c in convs]
+    return [c for c, ev in evs if ev.get("scores") and _unknown(ev) == unknown]
 
 
 def discard(convs: list[dict]) -> None:
-    """Delete trained conversations, earlier prefix files included: the round is on-policy, so data is
+    """Delete consumed conversations, earlier prefix files included: the round is on-policy, so data is
     consumed once and never trained on again."""
     for c in convs:
         for p in [c["path"], *c["superseded"]]:
@@ -112,18 +123,20 @@ def _refresh(url: str, served: str, model_id: str) -> bytes | None:
     return transport.load_global(url, served)
 
 
-def _due(provider: str, served: str | None, cfg: dict) -> list[dict] | None:
-    """The conversations to train on if a round is due, else None."""
+def _due(provider: str, served: str | None, cfg: dict) -> tuple[list[dict], list[dict]] | None:
+    """(conversations to train on, unknown ones to delete with them) if a round is due, else None."""
     if served is None or not cfg.get("federations") or not cfg.get("contribute", True):
         return None                                  # nothing to send a gradient to: never train
-    convs = ready(conversations(provider, served))
-    return convs if len(convs) >= int(cfg.get("train_every", 8)) else None
+    found = conversations(provider, served)
+    convs = ready(found)
+    return (convs, ready(found, unknown=True)) if len(convs) >= int(cfg.get("train_every", 8)) else None
 
 
 def maybe_train(provider: str, served: str | None, cfg: dict, out=sys.stderr) -> None:
-    convs = _due(provider, served, cfg)
-    if convs is None:
+    due = _due(provider, served, cfg)
+    if due is None:
         return
+    convs, unknown = due
     fed, skipped = _federation(cfg["federations"], served)
     # The config order is the user's priority, so every federation passed over is named with its reason.
     for url, why in skipped:
@@ -163,9 +176,10 @@ def maybe_train(provider: str, served: str | None, cfg: dict, out=sys.stderr) ->
         say(f"training failed ({e.__class__.__name__}: {e}); conversations kept.", file=out)
         return
     if ok:
-        discard(convs)
+        discard(convs + unknown)
         say(f"contributed a {res['phase']}-factor update from {res['n_episodes']} conversation(s) "
-            f"(mean return {res['mean_return']:+.2f}); they've been deleted.", file=out)
+            f"(mean return {res['mean_return']:+.2f}); they've been deleted"
+            + (f", and so have {len(unknown)} whose result nothing verified." if unknown else "."), file=out)
     else:
         say(f"{url} didn't accept the update; the conversations are kept for next time.", file=out)
 

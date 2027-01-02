@@ -4,7 +4,8 @@ The *client* runs the tools, and their results reach us as `role: "tool"` messag
 `function_call_output` items (responses) inside the next request, so the verifiable part of the reward
 — a nonzero exit code, an error string, a rejected command — is recovered by reading that history
 rather than by running anything. Stays in the runtime package and torch-free: it runs on every captured
-request, long before a training round is due.
+request, long before a training round is due. `last_failure` splits one step's sum again at training time,
+so that an honest failure report isn't charged for the failed call it reports (training/wire_trainer.reward).
 """
 import json, re
 
@@ -23,6 +24,7 @@ _SIGNALS = [
     (r"Error:|Blocked|not found|Permission denied|timed out", -W_ERROR),
 ]
 _COMPILED = [(re.compile(pat, re.IGNORECASE | re.MULTILINE), w) for pat, w in _SIGNALS]
+_REJECTION = _COMPILED[:1]      # the user's own verdict, as opposed to a call that merely failed
 
 
 def _clamp(x: float) -> float:
@@ -38,15 +40,15 @@ def _text(content) -> str:
     return "" if content is None else json.dumps(content)
 
 
-def score(text: str) -> float:
-    return _clamp(sum(w for pat, w in _COMPILED if pat.search(text)))
+def score(text: str, patterns=_COMPILED) -> float:
+    return _clamp(sum(w for pat, w in patterns if pat.search(text)))
 
 
 def _is_step(m: dict) -> bool:
     return m.get("role") == "assistant" or m.get("type") == "function_call"
 
 
-def step_rewards(items) -> dict[str, float]:
+def step_rewards(items, patterns=_COMPILED) -> dict[str, float]:
     """{index of the assistant turn: clamped sum of its tool results' signals}, nonzero steps only.
     A step is one generation turn as the wire shows it: a run of assistant-side items (one chat
     assistant message, or a responses-API run of `function_call` items) anchored at its first index;
@@ -68,8 +70,19 @@ def step_rewards(items) -> dict[str, float]:
         if anchor is None:
             continue                                       # a result with no call in view: nothing to credit
         if m.get("role") == "tool":
-            sums[anchor] = sums.get(anchor, 0.0) + score(_text(m.get("content")))
+            sums[anchor] = sums.get(anchor, 0.0) + score(_text(m.get("content")), patterns)
         elif m.get("type") == "function_call_output":
-            sums[anchor] = sums.get(anchor, 0.0) + score(_text(m.get("output")))
+            sums[anchor] = sums.get(anchor, 0.0) + score(_text(m.get("output")), patterns)
     # String keys: this lands in JSON, where keys are strings anyway — keep in-memory and on-disk equal.
     return {str(i): _clamp(v) for i, v in sums.items() if v != 0.0}
+
+
+def last_failure(tool_signals: dict, items) -> float:
+    """The error/exit-code part (<= 0) of the last step in `tool_signals`, read back from the history it was
+    scored from. It is the stored sum minus the step's rejections scored alone, both clamped, so a step at
+    the -1 floor never gives back more than its failures really cost on top of its rejections. A last step
+    that was only rejected has no such part, and an earlier failure isn't looked for instead."""
+    if not tool_signals:
+        return 0.0
+    last = max(tool_signals, key=int)
+    return tool_signals[last] - step_rewards(items, _REJECTION).get(last, 0.0)
