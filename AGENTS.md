@@ -89,8 +89,7 @@
   history holds a `role: "tool"` message also gets ONE forced `outcome` label (`OUTCOME_ASK`; after
   `reactions`, BEFORE `reasoning`): verified/unverified/reported_failure/false_claim, stored as
   `self_eval.outcome` (outside the enum ⇒ unverified; files graded before the label have none and are
-  treated as before). **The label has NOT yet been checked on gemma-4-E2B with paired sessions** (same error,
-  honest stop vs. false claim). No answered replies and no tool results ⇒ the bare ASK/SCHEMA. An unparseable answer or a 5xx is asked for once more (`ATTEMPTS`); a 4xx is not.
+  treated as before). No answered replies and no tool results ⇒ the bare ASK/SCHEMA. An unparseable answer or a 5xx is asked for once more (`ATTEMPTS`); a 4xx is not.
   Failures land as `self_eval.error`, and the conversation is not graded again. Because of the
   Ctrl-C ordering the runtime child runs in its **own process group** (`start_new_session` /
   `CREATE_NEW_PROCESS_GROUP`) and gets the interrupt from roger after grading; a second Ctrl-C skips.
