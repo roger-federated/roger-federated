@@ -547,6 +547,15 @@ def test_privacy_notice_shows_once_per_machine(tmp_path, monkeypatch):
     assert fresh.getvalue() == "" and not os.path.exists(str(tmp_path / "fresh"))
 
 
+def test_readme_limits_the_secrecy_claim_to_secure_aggregation():
+    # Bootstrap uploads are unmasked, so a readme promising that no server can decipher an update has to
+    # name that exception, and its link must land on a section PRIVACY.md really has.
+    root = pathlib.Path(__file__).parent.parent
+    claims = [l for l in (root / "readme.md").read_text(encoding="utf-8").splitlines() if "decipher" in l]
+    assert claims and all("`bootstrap` mode" in l and "PRIVACY.md#7-security-measures" in l for l in claims)
+    assert "\n## 7. Security Measures\n" in (root / "PRIVACY.md").read_text(encoding="utf-8")
+
+
 def test_transport_defaults_bare_host_to_https(monkeypatch):
     # The shipped default federation is a bare host; httpx refuses a scheme-less URL, which would have
     # made every probe fail-soft into silence.
