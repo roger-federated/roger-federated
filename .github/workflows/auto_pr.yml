@@ -6,6 +6,8 @@ on:
 
 jobs:
   claude:
+    # Claude's own pushes don't start another review: a fix this review pushes would otherwise loop.
+    if: github.event.action == 'opened' || github.actor != 'claude[bot]'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -37,6 +39,8 @@ jobs:
           # Commit as the Actions bot, not claude[bot] (the action's default), like auto_fix.yml.
           bot_name: "github-actions[bot]"
           bot_id: "41898282"
+          # auto_fix.yml opens its PRs as claude[bot]; the action rejects bot actors not named here.
+          allowed_bots: "claude"
           settings: |
             {
               "attribution": {
